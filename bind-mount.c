@@ -19,10 +19,59 @@
 
 #include "config.h"
 
+#include <stdint.h>
 #include <sys/mount.h>
+#include <sys/syscall.h>
 
 #include "utils.h"
 #include "bind-mount.h"
+
+#define BWRAP_AT_EMPTY_PATH 0x1000
+#define BWRAP_AT_RECURSIVE 0x8000
+#define BWRAP_MOUNT_ATTR_RDONLY 0x00000001ULL
+#define BWRAP_MOUNT_ATTR_NOSUID 0x00000002ULL
+#define BWRAP_MOUNT_ATTR_NODEV 0x00000004ULL
+
+struct bwrap_mount_attr {
+  uint64_t attr_set;
+  uint64_t attr_clr;
+  uint64_t propagation;
+  uint64_t userns_fd;
+};
+
+static int
+bwrap_mount_setattr (int fd, const struct bwrap_mount_attr *attr)
+{
+#ifdef __NR_mount_setattr
+  return syscall (__NR_mount_setattr, fd, "",
+                  BWRAP_AT_EMPTY_PATH | BWRAP_AT_RECURSIVE,
+                  attr, sizeof (*attr));
+#else
+  errno = ENOSYS;
+  return -1;
+#endif
+}
+
+static bool
+mount_setattr_is_supported (void)
+{
+#ifdef __NR_mount_setattr
+  static int supported = -1;
+  int saved_errno;
+
+  if (supported >= 0)
+    return supported;
+
+  saved_errno = errno;
+  errno = 0;
+  supported = syscall (__NR_mount_setattr, -1, NULL, 0, NULL, 0) == -1 && errno == EINVAL;
+  errno = saved_errno;
+
+  return supported;
+#else
+  return false;
+#endif
+}
 
 static char *
 skip_token (char *line, bool eat_whitespace)
@@ -414,6 +463,23 @@ bind_mount (int           proc_fd,
       return BIND_MOUNT_ERROR_REOPEN_DEST;
     }
 
+  if (recursive && !(options & BIND_FAIL_OPEN) && mount_setattr_is_supported ())
+    {
+      struct bwrap_mount_attr attr = { 0 };
+
+      attr.attr_set = BWRAP_MOUNT_ATTR_NOSUID |
+                      (devices ? 0 : BWRAP_MOUNT_ATTR_NODEV) |
+                      (readonly ? BWRAP_MOUNT_ATTR_RDONLY : 0);
+
+      if (bwrap_mount_setattr (dest_fd, &attr) == 0)
+        return BIND_MOUNT_SUCCESS;
+
+      if (failing_path != NULL)
+        *failing_path = steal_pointer (&resolved_dest);
+
+      return BIND_MOUNT_ERROR_REMOUNT_DEST;
+    }
+
   /* If we are in a case-insensitive filesystem, mountinfo might contain a
    * different case combination of the path we requested to mount.
    * This is due to the fact that the kernel, as of the beginning of 2021,
@@ -534,7 +600,7 @@ bind_mount_result_to_string (bind_mount_result res,
         break;
 
       case BIND_MOUNT_ERROR_REMOUNT_DEST:
-        string = xasprintf ("Unable to remount destination \"%s\" with correct flags",
+        string = xasprintf ("Unable to apply mount flags to destination \"%s\"",
                             failing_path);
         break;
 
