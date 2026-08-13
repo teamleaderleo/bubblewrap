@@ -25,6 +25,20 @@ ${BWRAP} --help > help.txt
 assert_file_has_content help.txt "usage: ${BWRAP}"
 ok "Help works"
 
+
+# FD arguments are stored as int, so values outside that range must be rejected
+# before they can alias a different live descriptor after narrowing.
+if printf '%s\0' '--version' | ${BWRAP} --args 4294967296 > oversized-fd-args.txt 2> oversized-fd-args.err; then
+    assert_not_reached "oversized --args fd was accepted"
+fi
+assert_file_has_content oversized-fd-args.err "Invalid fd: 4294967296"
+
+if ${BWRAP} --file 4294967296 /tmp/oversized-fd -- true > oversized-fd-file.txt 2> oversized-fd-file.err; then
+    assert_not_reached "oversized --file fd was accepted"
+fi
+assert_file_has_content oversized-fd-file.err "Invalid fd: 4294967296"
+ok "oversized fd arguments are rejected before narrowing"
+
 for ALT in "" "--unshare-user-try" "--unshare-pid" "--unshare-user-try --unshare-pid"; do
     # Test fuse fs as bind source
     if [ "x$FUSE_DIR" != "x" ]; then
